@@ -1,0 +1,8 @@
+- matchers:
+    - notify_channel="telegram-low"
+  receiver: telegram-low
+  group_by: ["alertname"]
+  group_wait: 2m
+  group_interval: 1h
+  repeat_interval: 168h
+  continue: false
