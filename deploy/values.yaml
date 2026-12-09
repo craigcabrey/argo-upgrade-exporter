@@ -1,4 +1,7 @@
 # bjw-s-labs/app-template (chart version 5.4.0)
+global:
+  nameOverride: argo-upgrade-exporter
+
 controllers:
   argo-upgrade-exporter:
     serviceAccount:
@@ -50,6 +53,7 @@ controllers:
             cpu: 200m
             memory: 256Mi
     pod:
+      automountServiceAccountToken: true
       securityContext:
         runAsNonRoot: true
         seccompProfile:
@@ -65,4 +69,3 @@ service:
 serviceAccount:
   argo-upgrade-exporter:
     enabled: false
-    name: argo-upgrade-exporter

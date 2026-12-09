@@ -82,9 +82,20 @@ fn prometheusrule_and_alertmanager_match_spec_labels_and_intervals() {
         "/readyz"
     );
     assert_eq!(
+        values_yaml["global"]["nameOverride"],
+        "argo-upgrade-exporter"
+    );
+    assert_eq!(
+        values_yaml["controllers"]["argo-upgrade-exporter"]["pod"]["automountServiceAccountToken"],
+        true
+    );
+    assert_eq!(
         values_yaml["serviceAccount"]["argo-upgrade-exporter"]["enabled"],
         false
     );
+    assert!(values_yaml["serviceAccount"]["argo-upgrade-exporter"]
+        .get("name")
+        .is_none());
     assert_eq!(
         values_yaml["controllers"]["argo-upgrade-exporter"]["serviceAccount"]["name"],
         "argo-upgrade-exporter"
