@@ -226,6 +226,30 @@ impl MetricsState {
             }
         }
 
+        upgrades.sort_by(|a, b| {
+            (&a.app, &a.name, &a.kind, &a.constraint).cmp(&(
+                &b.app,
+                &b.name,
+                &b.kind,
+                &b.constraint,
+            ))
+        });
+        broken_refs.sort_by(|a, b| {
+            (&a.app, &a.image, &a.constraint, a.reason.as_str()).cmp(&(
+                &b.app,
+                &b.image,
+                &b.constraint,
+                b.reason.as_str(),
+            ))
+        });
+        scan_errors.sort_by(|a, b| {
+            (a.source.as_str(), &a.target, &a.message).cmp(&(
+                b.source.as_str(),
+                &b.target,
+                &b.message,
+            ))
+        });
+
         for up in &upgrades {
             guard
                 .upgrade_available
@@ -489,5 +513,90 @@ mod tests {
         let r_pruned = state.apply_scan_results(vec![], 0, 0, 0.1, 2001).await;
         assert!(r_pruned.upgrades.is_empty());
         assert!(r_pruned.broken_refs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scan_report_sorts_upgrades_and_broken_refs_deterministically() {
+        let state = MetricsState::new();
+        let make_up = |app: &str, name: &str| TargetEvaluation {
+            key: TargetKey {
+                kind: UpgradeKind::Image,
+                app: app.to_string(),
+                name: name.to_string(),
+                constraint: "1.x".to_string(),
+            },
+            kind: UpgradeKind::Image,
+            result: TargetEvalResult::Finding(Some(UpgradeFinding {
+                app: app.to_string(),
+                kind: UpgradeKind::Image,
+                name: name.to_string(),
+                constraint: "1.x".to_string(),
+                category: UpgradeCategory::Major,
+                current: "1.0.0".to_string(),
+                latest: "2.0.0".to_string(),
+                current_major: 1,
+                latest_major: 2,
+            })),
+        };
+        let make_br = |app: &str, image: &str| TargetEvaluation {
+            key: TargetKey {
+                kind: UpgradeKind::Image,
+                app: app.to_string(),
+                name: image.to_string(),
+                constraint: "1.x".to_string(),
+            },
+            kind: UpgradeKind::Image,
+            result: TargetEvalResult::Broken(BrokenRefFinding {
+                app: app.to_string(),
+                image: image.to_string(),
+                constraint: "1.x".to_string(),
+                reason: BrokenReason::Http404,
+            }),
+        };
+
+        let report = state
+            .apply_scan_results(
+                vec![
+                    make_up("zeta", "ghcr.io/z/app"),
+                    make_up("alpha", "ghcr.io/a/z-img"),
+                    make_up("alpha", "ghcr.io/a/a-img"),
+                    make_br("z-broken", "ghcr.io/z/missing"),
+                    make_br("a-broken", "ghcr.io/a/z-missing"),
+                    make_br("a-broken", "ghcr.io/a/a-missing"),
+                ],
+                0,
+                6,
+                0.5,
+                3000,
+            )
+            .await;
+
+        let up_pairs: Vec<(&str, &str)> = report
+            .upgrades
+            .iter()
+            .map(|u| (u.app.as_str(), u.name.as_str()))
+            .collect();
+        assert_eq!(
+            up_pairs,
+            vec![
+                ("alpha", "ghcr.io/a/a-img"),
+                ("alpha", "ghcr.io/a/z-img"),
+                ("zeta", "ghcr.io/z/app"),
+            ]
+        );
+
+        let br_pairs: Vec<(&str, &str)> = report
+            .broken_refs
+            .iter()
+            .map(|b| (b.app.as_str(), b.image.as_str()))
+            .collect();
+        assert_eq!(
+            br_pairs,
+            vec![
+                ("a-broken", "ghcr.io/a/a-missing"),
+                ("a-broken", "ghcr.io/a/z-missing"),
+                ("z-broken", "ghcr.io/z/missing"),
+            ]
+        );
     }
 }

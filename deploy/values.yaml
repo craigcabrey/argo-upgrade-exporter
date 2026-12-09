@@ -1,6 +1,8 @@
 # bjw-s-labs/app-template (chart version 5.4.0)
 controllers:
   argo-upgrade-exporter:
+    serviceAccount:
+      name: argo-upgrade-exporter
     containers:
       app:
         image:
@@ -62,5 +64,5 @@ service:
 
 serviceAccount:
   argo-upgrade-exporter:
-    enabled: true
+    enabled: false
     name: argo-upgrade-exporter

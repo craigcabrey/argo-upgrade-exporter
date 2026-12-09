@@ -1,4 +1,4 @@
-use crate::semver_util::Constraint;
+use crate::semver_util::{Constraint, FlexVersion};
 use globset::Glob;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
 use kube::api::{Api, DynamicObject, ListParams};
@@ -51,8 +51,20 @@ pub enum WorkloadKind {
     DaemonSet,
 }
 
+impl WorkloadKind {
+    pub fn from_k8s_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "Deployment" => Some(Self::Deployment),
+            "StatefulSet" => Some(Self::StatefulSet),
+            "DaemonSet" => Some(Self::DaemonSet),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct WorkloadInfo {
+    pub name: String,
     pub namespace: String,
     pub labels: BTreeMap<String, String>,
     pub kind: WorkloadKind,
@@ -127,6 +139,17 @@ pub struct ApplicationSummary {
 
 #[derive(Clone, Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct ArgoResourceStatus {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub namespace: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct ApplicationStatus {
     #[serde(default)]
     pub sync: SyncStatus,
@@ -134,6 +157,8 @@ pub struct ApplicationStatus {
     pub history: Vec<RevisionHistory>,
     #[serde(default)]
     pub summary: ApplicationSummary,
+    #[serde(default)]
+    pub resources: Vec<ArgoResourceStatus>,
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -261,10 +286,7 @@ pub fn extract_targets(
 
             for app in apps.iter().filter(|a| matcher.is_match(&a.metadata.name)) {
                 let app_ns = app.spec.destination.namespace.clone().unwrap_or_default();
-                let matching_workloads: Vec<&WorkloadInfo> = workloads
-                    .iter()
-                    .filter(|w| workload_matches_app(w, &app.metadata.name, &app_ns))
-                    .collect();
+                let matching_workloads = match_app_workloads(app, &app_ns, workloads);
                 let scaled_to_zero = is_app_scaled_to_zero(&matching_workloads);
 
                 for img in &app_ref.images {
@@ -368,7 +390,7 @@ fn canonical_repo_key(repo: &str) -> String {
     if !first.contains('.') && !first.contains(':') && first != "localhost" {
         return format!("docker.io/{repo}");
     }
-    if first == "index.docker.io" || first == "registry-1.docker.io" {
+    if first == "docker.io" || first == "index.docker.io" || first == "registry-1.docker.io" {
         let rest = parts[1..].join("/");
         if parts.len() == 2 {
             return format!("docker.io/library/{rest}");
@@ -384,6 +406,46 @@ fn parse_strategy(raw: Option<&str>) -> UpdateStrategy {
         Some("digest") => UpdateStrategy::Digest,
         Some(other) => UpdateStrategy::Other(other.to_string()),
     }
+}
+
+fn match_app_workloads<'a>(
+    app: &ArgoApplication,
+    app_ns: &str,
+    workloads: &'a [WorkloadInfo],
+) -> Vec<&'a WorkloadInfo> {
+    let resource_workloads: Vec<(WorkloadKind, &str, &str)> = app
+        .status
+        .resources
+        .iter()
+        .filter_map(|r| {
+            let kind = WorkloadKind::from_k8s_kind(&r.kind)?;
+            if r.name.is_empty() {
+                return None;
+            }
+            let ns = if r.namespace.is_empty() {
+                app_ns
+            } else {
+                r.namespace.as_str()
+            };
+            Some((kind, ns, r.name.as_str()))
+        })
+        .collect();
+
+    if !resource_workloads.is_empty() {
+        return workloads
+            .iter()
+            .filter(|w| {
+                resource_workloads.iter().any(|&(kind, ns, name)| {
+                    w.kind == kind && w.name == name && (ns.is_empty() || w.namespace == ns)
+                })
+            })
+            .collect();
+    }
+
+    workloads
+        .iter()
+        .filter(|w| workload_matches_app(w, &app.metadata.name, app_ns))
+        .collect()
 }
 
 fn workload_matches_app(w: &WorkloadInfo, app_name: &str, app_ns: &str) -> bool {
@@ -416,15 +478,29 @@ fn find_tag_in_images<'a>(
     images: impl IntoIterator<Item = &'a str>,
     repo_key: &str,
 ) -> Option<String> {
+    let mut best_semver: Option<(FlexVersion, String)> = None;
+    let mut first_non_semver: Option<String> = None;
+
     for raw in images {
         let (dep_repo, dep_tag) = split_image_repo_and_tag(raw);
         if canonical_repo_key(&dep_repo) == repo_key {
             if let Some(tag) = dep_tag.filter(|t| !t.is_empty()) {
-                return Some(tag);
+                if let Some(v) = FlexVersion::parse(&tag) {
+                    let replace = match &best_semver {
+                        None => true,
+                        Some((best_v, _)) => v.cmp_candidate(best_v) == std::cmp::Ordering::Greater,
+                    };
+                    if replace {
+                        best_semver = Some((v, tag));
+                    }
+                } else if first_non_semver.is_none() {
+                    first_non_semver = Some(tag);
+                }
             }
         }
     }
-    None
+
+    best_semver.map(|(_, tag)| tag).or(first_non_semver)
 }
 
 fn resolve_current_image_tag(
@@ -487,6 +563,7 @@ fn workload_from_meta(
     pod_spec: Option<&k8s_openapi::api::core::v1::PodSpec>,
 ) -> WorkloadInfo {
     WorkloadInfo {
+        name: meta.name.unwrap_or_default(),
         namespace: meta.namespace.unwrap_or_default(),
         labels: meta.labels.unwrap_or_default(),
         kind,
@@ -686,6 +763,7 @@ mod tests {
         .unwrap();
 
         let workloads = vec![WorkloadInfo {
+            name: "dyson-sphere-program".to_string(),
             namespace: "games".to_string(),
             labels: BTreeMap::from([(
                 "argocd.argoproj.io/instance".to_string(),
@@ -734,6 +812,18 @@ mod tests {
         );
         assert_eq!(canonical_repo_key("nginx"), "docker.io/library/nginx");
         assert_eq!(
+            canonical_repo_key("docker.io/eclipse-mosquitto"),
+            "docker.io/library/eclipse-mosquitto"
+        );
+        assert_eq!(
+            canonical_repo_key("eclipse-mosquitto"),
+            "docker.io/library/eclipse-mosquitto"
+        );
+        assert_eq!(
+            canonical_repo_key("index.docker.io/eclipse-mosquitto"),
+            "docker.io/library/eclipse-mosquitto"
+        );
+        assert_eq!(
             canonical_repo_key("index.docker.io/nginx"),
             "docker.io/library/nginx"
         );
@@ -768,6 +858,7 @@ mod tests {
 
         let ds_and_zero_dep = vec![
             WorkloadInfo {
+                name: "worker-dep".to_string(),
                 namespace: "default".to_string(),
                 labels: BTreeMap::from([(
                     "app.kubernetes.io/instance".to_string(),
@@ -778,6 +869,7 @@ mod tests {
                 images: vec!["docker.io/library/nginx:1.25.0".to_string()],
             },
             WorkloadInfo {
+                name: "worker-ds".to_string(),
                 namespace: "default".to_string(),
                 labels: BTreeMap::from([(
                     "app.kubernetes.io/instance".to_string(),
@@ -798,6 +890,7 @@ mod tests {
         assert_eq!(res.image_targets[0].current_tag.as_deref(), Some("1.25.0"));
 
         let default_replicas_dep = vec![WorkloadInfo {
+            name: "worker-dep".to_string(),
             namespace: "default".to_string(),
             labels: BTreeMap::from([(
                 "argocd.argoproj.io/instance".to_string(),
@@ -933,5 +1026,80 @@ mod tests {
             Some("1.4.0")
         );
         assert!(result.image_targets[0].scaled_to_zero);
+    }
+
+    #[test]
+    fn matches_workloads_via_status_resources_when_helm_instance_label_differs() {
+        let esphome: ArgoApplication = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "esphome" },
+            "spec": { "destination": { "namespace": "home-automation" } },
+            "status": {
+                "resources": [
+                    { "kind": "Service", "namespace": "home-automation", "name": "esphome" },
+                    { "kind": "Deployment", "namespace": "home-automation", "name": "esphome" }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let updater: ImageUpdaterResource = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "prod" },
+            "spec": {
+                "applicationRefs": [{
+                    "namePattern": "esphome",
+                    "images": [{ "imageName": "ghcr.io/esphome/esphome:x.x" }]
+                }]
+            }
+        }))
+        .unwrap();
+
+        // Helm app-template sets app.kubernetes.io/instance: prod instead of esphome.
+        let workloads = vec![WorkloadInfo {
+            name: "esphome".to_string(),
+            namespace: "home-automation".to_string(),
+            labels: BTreeMap::from([(
+                "app.kubernetes.io/instance".to_string(),
+                "prod".to_string(),
+            )]),
+            kind: WorkloadKind::Deployment,
+            replicas: Some(0),
+            images: vec!["ghcr.io/esphome/esphome:2026.2.0".to_string()],
+        }];
+
+        let res = extract_targets(&[esphome], &[updater], &workloads);
+        assert_eq!(res.image_targets.len(), 1);
+        assert!(res.image_targets[0].scaled_to_zero);
+        assert_eq!(
+            res.image_targets[0].current_tag.as_deref(),
+            Some("2026.2.0")
+        );
+    }
+
+    #[test]
+    fn find_tag_in_images_prefers_highest_semver_over_latest() {
+        let mosquitto_images = [
+            "docker.io/library/eclipse-mosquitto:latest",
+            "docker.io/eclipse-mosquitto:2.0.23",
+        ];
+        assert_eq!(
+            find_tag_in_images(mosquitto_images, "docker.io/library/eclipse-mosquitto").as_deref(),
+            Some("2.0.23")
+        );
+
+        let homepage_images = [
+            "ghcr.io/gethomepage/homepage:v1.8.0",
+            "ghcr.io/gethomepage/homepage:v2.9.1",
+            "ghcr.io/gethomepage/homepage:latest",
+        ];
+        assert_eq!(
+            find_tag_in_images(homepage_images, "ghcr.io/gethomepage/homepage").as_deref(),
+            Some("v2.9.1")
+        );
+
+        let non_semver_only = ["ghcr.io/games/dsp:latest", "ghcr.io/games/dsp:master"];
+        assert_eq!(
+            find_tag_in_images(non_semver_only, "ghcr.io/games/dsp").as_deref(),
+            Some("latest")
+        );
     }
 }

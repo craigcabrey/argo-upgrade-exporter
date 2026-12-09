@@ -166,6 +166,20 @@ impl FlexVersion {
         self.prerelease.is_some()
     }
 
+    pub fn numeric_segments(&self) -> usize {
+        let no_v = strip_v_prefix(self.raw.trim());
+        let without_build = no_v.split('+').next().unwrap_or(no_v);
+        let core = without_build.split('-').next().unwrap_or(without_build);
+        core.split('.').count()
+    }
+
+    pub fn cmp_candidate(&self, other: &Self) -> Ordering {
+        self.cmp(other)
+            .then_with(|| self.numeric_segments().cmp(&other.numeric_segments()))
+            .then_with(|| self.raw.len().cmp(&other.raw.len()))
+            .then_with(|| self.raw.cmp(&other.raw))
+    }
+
     pub fn to_semver(&self) -> semver::Version {
         let mut v = semver::Version::new(self.major, self.minor, self.patch);
         if let Some(pre) = &self.prerelease {
@@ -214,6 +228,17 @@ fn has_range_syntax(s: &str) -> bool {
         || s.contains("||")
         || s.contains(',')
         || s.starts_with('=')
+}
+
+fn is_wildcard_any(s: &str) -> bool {
+    let body = s
+        .strip_prefix('v')
+        .or_else(|| s.strip_prefix('V'))
+        .unwrap_or(s);
+    if body.is_empty() {
+        return false;
+    }
+    body.split('.').all(|part| matches!(part, "*" | "x" | "X"))
 }
 
 fn split_constraint_flavor(token: &str) -> (&str, Option<String>) {
@@ -274,8 +299,16 @@ fn parse_branch_with_flavor(
             Some(expected) if *expected != tok_flavor => return Err(()),
             Some(_) => {}
         }
-        let no_v = v_re.replace_all(core, "$1$2");
-        normalized_tokens.push(no_v.into_owned());
+        if is_wildcard_any(core) {
+            normalized_tokens.push("*".to_string());
+        } else {
+            let no_v = v_re.replace_all(core, "$1$2");
+            normalized_tokens.push(no_v.into_owned());
+        }
+    }
+
+    if normalized_tokens.len() == 1 && normalized_tokens[0] == "*" {
+        return Ok((semver::VersionReq::STAR, branch_flavor.unwrap_or(None)));
     }
 
     if is_or_branch && normalized_tokens.len() == 1 {
@@ -537,5 +570,34 @@ mod tests {
         assert!(or_exact.matches(&FlexVersion::parse("1.2.3").unwrap()));
         assert!(or_exact.matches(&FlexVersion::parse("2.0.0").unwrap()));
         assert!(!or_exact.matches(&FlexVersion::parse("1.5.0").unwrap()));
+    }
+
+    #[test]
+    fn parses_wildcard_any_constraints_and_prefers_explicit_candidates() {
+        for raw in [
+            "*", "x", "X", "x.x", "x.x.x", "vx.x", "vx.x.x", "Vx.x.x", "*.*", "*.*.*",
+        ] {
+            let c = Constraint::parse(raw);
+            assert!(c.is_range(), "{raw} should parse as Range");
+            assert!(!c.is_non_semver(), "{raw} should not be NonSemver");
+            assert_eq!(c.flavor, None, "{raw} should have no flavor");
+            assert!(c.matches(&FlexVersion::parse("1.2.3").unwrap()));
+            assert!(c.matches(&FlexVersion::parse("v2026.4.0").unwrap()));
+            assert!(!c.matches(&FlexVersion::parse("1.2.3-alpine").unwrap()));
+        }
+
+        let flavored = Constraint::parse("x.x-alpine");
+        assert!(flavored.is_range());
+        assert!(!flavored.is_non_semver());
+        assert_eq!(flavored.flavor.as_deref(), Some("alpine"));
+        assert!(flavored.matches(&FlexVersion::parse("3.19.1-alpine").unwrap()));
+        assert!(!flavored.matches(&FlexVersion::parse("3.19.1").unwrap()));
+        assert!(!flavored.matches(&FlexVersion::parse("3.19.1-bookworm").unwrap()));
+
+        let short = FlexVersion::parse("4.5").unwrap();
+        let explicit = FlexVersion::parse("4.5.0").unwrap();
+        assert_eq!(short.cmp(&explicit), Ordering::Equal);
+        assert_eq!(explicit.cmp_candidate(&short), Ordering::Greater);
+        assert_eq!(short.cmp_candidate(&explicit), Ordering::Less);
     }
 }

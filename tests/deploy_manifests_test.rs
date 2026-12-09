@@ -81,6 +81,14 @@ fn prometheusrule_and_alertmanager_match_spec_labels_and_intervals() {
         container["probes"]["readiness"]["spec"]["httpGet"]["path"],
         "/readyz"
     );
+    assert_eq!(
+        values_yaml["serviceAccount"]["argo-upgrade-exporter"]["enabled"],
+        false
+    );
+    assert_eq!(
+        values_yaml["controllers"]["argo-upgrade-exporter"]["serviceAccount"]["name"],
+        "argo-upgrade-exporter"
+    );
 }
 
 #[test]

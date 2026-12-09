@@ -321,7 +321,7 @@ pub async fn evaluate_image_target(
     let constraint = Constraint::parse(&target.constraint);
     let current_ver_opt = target.current_tag.as_deref().and_then(FlexVersion::parse);
 
-    if constraint.is_non_semver() || (target.current_tag.is_some() && current_ver_opt.is_none()) {
+    if constraint.is_non_semver() {
         return TargetEvaluation {
             key,
             kind: UpgradeKind::Image,
@@ -362,6 +362,15 @@ pub async fn evaluate_image_target(
     };
 
     let Some(current_ver) = current_ver_opt else {
+        if let Some(raw_tag) = &target.current_tag {
+            tracing::debug!(
+                app = %target.app,
+                image = %img_ref.display_name,
+                tag = %raw_tag,
+                constraint = %target.constraint,
+                "skipping non-semver deployed tag under semver constraint"
+            );
+        }
         return TargetEvaluation {
             key,
             kind: UpgradeKind::Image,
@@ -390,7 +399,7 @@ pub async fn evaluate_image_target(
         best_per_major
             .entry(v.major)
             .and_modify(|existing| {
-                if v > *existing {
+                if v.cmp_candidate(existing) == std::cmp::Ordering::Greater {
                     *existing = v.clone();
                 }
             })
@@ -534,8 +543,13 @@ impl<D: K8sDiscoverer> Scanner<D> {
         let mut fetched_indexes: HashMap<String, Result<Arc<crate::helm::HelmIndex>, HelmError>> =
             HashMap::new();
         while let Some(joined) = repo_set.join_next().await {
-            if let Ok((repo, res)) = joined {
-                fetched_indexes.insert(repo, res);
+            match joined {
+                Ok((repo, res)) => {
+                    fetched_indexes.insert(repo, res);
+                }
+                Err(join_err) => {
+                    tracing::warn!(error = %join_err, "helm repo fetch task failed");
+                }
             }
         }
 
@@ -587,8 +601,11 @@ impl<D: K8sDiscoverer> Scanner<D> {
             }
         }
         while let Some(joined) = oci_helm_set.join_next().await {
-            if let Ok(eval) = joined {
-                evaluations.push(eval);
+            match joined {
+                Ok(eval) => evaluations.push(eval),
+                Err(join_err) => {
+                    tracing::warn!(error = %join_err, "oci helm evaluation task failed");
+                }
             }
         }
 
@@ -603,8 +620,11 @@ impl<D: K8sDiscoverer> Scanner<D> {
             image_set.spawn(async move { evaluate_image_target(&target, &reg).await });
         }
         while let Some(joined) = image_set.join_next().await {
-            if let Ok(eval) = joined {
-                evaluations.push(eval);
+            match joined {
+                Ok(eval) => evaluations.push(eval),
+                Err(join_err) => {
+                    tracing::warn!(error = %join_err, "image evaluation task failed");
+                }
             }
         }
 
@@ -998,5 +1018,108 @@ mod tests {
         assert!(err_scanner.run_once().await.is_err());
         let text = metrics.render_openmetrics().await;
         assert!(text.contains("argo_upgrade_exporter_errors_total{source=\"k8s\"} 1"));
+    }
+
+    #[tokio::test]
+    async fn skips_non_semver_deployed_tag_when_constraint_is_semver() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/linuxserver/plex/tags/list"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tags": ["latest", "v1.41.5", "v2.0.0"]
+            })))
+            .mount(&server)
+            .await;
+
+        let registry = RegistryClient::new(Duration::from_secs(5), 4)
+            .unwrap()
+            .with_host_overrides(HashMap::from([("lscr.io".to_string(), server.uri())]));
+
+        let latest_deployed = ImageTarget {
+            app: "plex".to_string(),
+            namespace: "media".to_string(),
+            image_name: "lscr.io/linuxserver/plex:v1.x".to_string(),
+            repository: "lscr.io/linuxserver/plex".to_string(),
+            constraint: "v1.x".to_string(),
+            current_tag: Some("latest".to_string()),
+            update_strategy: UpdateStrategy::Semver,
+            scaled_to_zero: false,
+        };
+        let eval_latest = evaluate_image_target(&latest_deployed, &registry).await;
+        assert!(matches!(
+            eval_latest.result,
+            TargetEvalResult::Finding(None)
+        ));
+
+        let bad_constraint = ImageTarget {
+            app: "game".to_string(),
+            namespace: "games".to_string(),
+            image_name: "lscr.io/linuxserver/plex:master".to_string(),
+            repository: "lscr.io/linuxserver/plex".to_string(),
+            constraint: "master".to_string(),
+            current_tag: Some("master".to_string()),
+            update_strategy: UpdateStrategy::Semver,
+            scaled_to_zero: false,
+        };
+        let eval_bad = evaluate_image_target(&bad_constraint, &registry).await;
+        match eval_bad.result {
+            TargetEvalResult::Broken(b) => {
+                assert_eq!(b.reason, BrokenReason::NonSemverConstraint);
+            }
+            other => panic!("expected NonSemverConstraint, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn prefers_explicit_patch_tag_4_5_0_over_4_5() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/teslamate/teslamate/tags/list"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tags": ["3.0.0", "4.5.0", "4.5"]
+            })))
+            .mount(&server)
+            .await;
+
+        mount_tag(
+            &server,
+            "teslamate/teslamate",
+            "3.0.0",
+            "sha256:300",
+            "sha256:cfg300",
+            "2025-01-01T00:00:00Z",
+        )
+        .await;
+        mount_tag(
+            &server,
+            "teslamate/teslamate",
+            "4.5.0",
+            "sha256:450",
+            "sha256:cfg450",
+            "2026-03-01T00:00:00Z",
+        )
+        .await;
+
+        let registry = RegistryClient::new(Duration::from_secs(5), 4)
+            .unwrap()
+            .with_host_overrides(HashMap::from([("ghcr.io".to_string(), server.uri())]));
+
+        let target = ImageTarget {
+            app: "teslamate".to_string(),
+            namespace: "teslamate".to_string(),
+            image_name: "ghcr.io/teslamate/teslamate:3.x".to_string(),
+            repository: "ghcr.io/teslamate/teslamate".to_string(),
+            constraint: "3.x".to_string(),
+            current_tag: Some("3.0.0".to_string()),
+            update_strategy: UpdateStrategy::Semver,
+            scaled_to_zero: false,
+        };
+        let eval = evaluate_image_target(&target, &registry).await;
+        match eval.result {
+            TargetEvalResult::Finding(Some(f)) => {
+                assert_eq!(f.latest, "4.5.0");
+            }
+            other => panic!("expected 4.5.0 finding, got {other:?}"),
+        }
     }
 }

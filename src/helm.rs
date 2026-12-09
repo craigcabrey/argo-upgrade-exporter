@@ -150,7 +150,7 @@ pub fn select_best_helm_candidate(
         .filter_map(|e| FlexVersion::parse(&e.version))
         .filter(|v| allow_prerelease || !v.is_prerelease())
         .filter(|v| v.flavor.as_ref() == target_flavor)
-        .max()
+        .max_by(FlexVersion::cmp_candidate)
 }
 
 pub fn is_oci_repo_url(repo_url: &str) -> bool {
@@ -238,5 +238,23 @@ mod tests {
             normalize_index_url("https://charts.example.com/index.yaml"),
             "https://charts.example.com/index.yaml"
         );
+    }
+
+    #[test]
+    fn prefers_more_explicit_helm_candidate_on_semver_tie() {
+        let entries = vec![
+            HelmChartEntry {
+                version: "4.5.0".to_string(),
+                deprecated: false,
+            },
+            HelmChartEntry {
+                version: "4.5".to_string(),
+                deprecated: false,
+            },
+        ];
+        let current = FlexVersion::parse("3.0.0").unwrap();
+        let constraint = Constraint::parse("^3.0");
+        let best = select_best_helm_candidate(&entries, &current, &constraint).unwrap();
+        assert_eq!(best.raw, "4.5.0");
     }
 }
