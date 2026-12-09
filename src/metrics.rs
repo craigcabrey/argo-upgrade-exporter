@@ -1,0 +1,493 @@
+use crate::evaluator::{
+    BrokenRefFinding, ErrorSource, ScanErrorRecord, ScanReport, TargetEvalResult, TargetEvaluation,
+    TargetKey, UpgradeFinding,
+};
+use crate::k8s::K8sError;
+use prometheus_client::encoding::text::encode;
+use prometheus_client::encoding::EncodeLabelSet;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
+use prometheus_client::registry::Registry;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicU64;
+use tokio::sync::RwLock;
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct UpgradeAvailableLabels {
+    app: String,
+    kind: String,
+    name: String,
+    constraint: String,
+    category: String,
+    current_major: String,
+    latest_major: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct UpgradeInfoLabels {
+    app: String,
+    kind: String,
+    name: String,
+    constraint: String,
+    current: String,
+    latest: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct BrokenRefLabels {
+    app: String,
+    image: String,
+    constraint: String,
+    reason: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct TrackedLabels {
+    kind: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ErrorLabels {
+    source: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CachedTargetState {
+    upgrade: Option<UpgradeFinding>,
+    broken: Option<BrokenRefFinding>,
+    consecutive_transient_failures: u32,
+}
+
+struct InnerMetrics {
+    ready: bool,
+    cached_targets: HashMap<TargetKey, CachedTargetState>,
+    last_report: ScanReport,
+    upgrade_available: Family<UpgradeAvailableLabels, Gauge>,
+    upgrade_info: Family<UpgradeInfoLabels, Gauge>,
+    ref_broken: Family<BrokenRefLabels, Gauge>,
+    last_success_timestamp_seconds: Gauge<f64, AtomicU64>,
+    scrape_duration_seconds: Gauge<f64, AtomicU64>,
+    tracked_total: Family<TrackedLabels, Gauge>,
+    errors: Family<ErrorLabels, Counter>,
+    registry: Registry,
+}
+
+pub struct MetricsState {
+    inner: RwLock<InnerMetrics>,
+}
+
+impl Default for MetricsState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MetricsState {
+    pub fn new() -> Self {
+        let mut registry = Registry::default();
+        let upgrade_available = Family::<UpgradeAvailableLabels, Gauge>::default();
+        let upgrade_info = Family::<UpgradeInfoLabels, Gauge>::default();
+        let ref_broken = Family::<BrokenRefLabels, Gauge>::default();
+        let last_success_timestamp_seconds = Gauge::<f64, AtomicU64>::default();
+        let scrape_duration_seconds = Gauge::<f64, AtomicU64>::default();
+        let tracked_total = Family::<TrackedLabels, Gauge>::default();
+        let errors = Family::<ErrorLabels, Counter>::default();
+
+        registry.register(
+            "argo_upgrade_available",
+            "Pending Argo CD Helm chart or ImageUpdater major/pinned upgrades (without patch-churn labels)",
+            upgrade_available.clone(),
+        );
+        registry.register(
+            "argo_upgrade_info",
+            "Exact current and latest versions for pending Argo CD upgrades",
+            upgrade_info.clone(),
+        );
+        registry.register(
+            "argo_image_updater_ref_broken",
+            "Broken Argo CD ImageUpdater image references",
+            ref_broken.clone(),
+        );
+        registry.register(
+            "argo_upgrade_exporter_last_success_timestamp_seconds",
+            "Unix epoch seconds of the most recent completed scan without a top-level Kubernetes failure",
+            last_success_timestamp_seconds.clone(),
+        );
+        registry.register(
+            "argo_upgrade_exporter_scrape_duration_seconds",
+            "Duration in seconds of the most recent scan",
+            scrape_duration_seconds.clone(),
+        );
+        registry.register(
+            "argo_upgrade_exporter_tracked_total",
+            "Total Helm chart and container image targets evaluated in the latest scan",
+            tracked_total.clone(),
+        );
+        registry.register(
+            "argo_upgrade_exporter_errors",
+            "Cumulative transient or discovery errors by source",
+            errors.clone(),
+        );
+
+        Self {
+            inner: RwLock::new(InnerMetrics {
+                ready: false,
+                cached_targets: HashMap::new(),
+                last_report: ScanReport::default(),
+                upgrade_available,
+                upgrade_info,
+                ref_broken,
+                last_success_timestamp_seconds,
+                scrape_duration_seconds,
+                tracked_total,
+                errors,
+                registry,
+            }),
+        }
+    }
+
+    pub async fn apply_scan_results(
+        &self,
+        evals: Vec<TargetEvaluation>,
+        tracked_helm: u64,
+        tracked_image: u64,
+        duration_secs: f64,
+        timestamp_secs: i64,
+    ) -> ScanReport {
+        let mut guard = self.inner.write().await;
+
+        let mut active_keys = HashSet::with_capacity(evals.len());
+        let mut scan_errors: Vec<ScanErrorRecord> = Vec::new();
+
+        for eval in evals {
+            active_keys.insert(eval.key.clone());
+            match eval.result {
+                TargetEvalResult::Finding(opt_finding) => {
+                    guard.cached_targets.insert(
+                        eval.key,
+                        CachedTargetState {
+                            upgrade: opt_finding,
+                            broken: None,
+                            consecutive_transient_failures: 0,
+                        },
+                    );
+                }
+                TargetEvalResult::Broken(broken) => {
+                    guard.cached_targets.insert(
+                        eval.key,
+                        CachedTargetState {
+                            upgrade: None,
+                            broken: Some(broken),
+                            consecutive_transient_failures: 0,
+                        },
+                    );
+                }
+                TargetEvalResult::TransientError(err) => {
+                    guard
+                        .errors
+                        .get_or_create(&ErrorLabels {
+                            source: err.source.as_str().to_string(),
+                        })
+                        .inc();
+                    scan_errors.push(err);
+
+                    let should_evict = match guard.cached_targets.get_mut(&eval.key) {
+                        Some(entry) => {
+                            entry.consecutive_transient_failures += 1;
+                            entry.consecutive_transient_failures >= 4
+                        }
+                        None => false,
+                    };
+                    if should_evict {
+                        guard.cached_targets.remove(&eval.key);
+                    }
+                }
+            }
+        }
+
+        // Prune targets that no longer exist in Argo CD discovery.
+        guard.cached_targets.retain(|k, _| active_keys.contains(k));
+
+        guard.upgrade_available.clear();
+        guard.upgrade_info.clear();
+        guard.ref_broken.clear();
+        guard.tracked_total.clear();
+
+        let mut upgrades = Vec::new();
+        let mut broken_refs = Vec::new();
+
+        for cached in guard.cached_targets.values() {
+            if let Some(up) = &cached.upgrade {
+                upgrades.push(up.clone());
+            }
+            if let Some(br) = &cached.broken {
+                broken_refs.push(br.clone());
+            }
+        }
+
+        for up in &upgrades {
+            guard
+                .upgrade_available
+                .get_or_create(&UpgradeAvailableLabels {
+                    app: up.app.clone(),
+                    kind: up.kind.as_str().to_string(),
+                    name: up.name.clone(),
+                    constraint: up.constraint.clone(),
+                    category: up.category.as_str().to_string(),
+                    current_major: up.current_major.to_string(),
+                    latest_major: up.latest_major.to_string(),
+                })
+                .set(1);
+
+            guard
+                .upgrade_info
+                .get_or_create(&UpgradeInfoLabels {
+                    app: up.app.clone(),
+                    kind: up.kind.as_str().to_string(),
+                    name: up.name.clone(),
+                    constraint: up.constraint.clone(),
+                    current: up.current.clone(),
+                    latest: up.latest.clone(),
+                })
+                .set(1);
+        }
+
+        for br in &broken_refs {
+            guard
+                .ref_broken
+                .get_or_create(&BrokenRefLabels {
+                    app: br.app.clone(),
+                    image: br.image.clone(),
+                    constraint: br.constraint.clone(),
+                    reason: br.reason.as_str().to_string(),
+                })
+                .set(1);
+        }
+
+        guard
+            .tracked_total
+            .get_or_create(&TrackedLabels {
+                kind: "helm".to_string(),
+            })
+            .set(tracked_helm as i64);
+        guard
+            .tracked_total
+            .get_or_create(&TrackedLabels {
+                kind: "image".to_string(),
+            })
+            .set(tracked_image as i64);
+
+        guard
+            .last_success_timestamp_seconds
+            .set(timestamp_secs as f64);
+        guard.scrape_duration_seconds.set(duration_secs);
+        guard.ready = true;
+
+        let report = ScanReport {
+            upgrades,
+            broken_refs,
+            errors: scan_errors,
+            tracked_helm,
+            tracked_image,
+            duration_secs,
+            timestamp_secs,
+        };
+        guard.last_report = report.clone();
+        report
+    }
+
+    pub async fn record_k8s_error(&self, _err: &K8sError) {
+        let guard = self.inner.write().await;
+        guard
+            .errors
+            .get_or_create(&ErrorLabels {
+                source: ErrorSource::K8s.as_str().to_string(),
+            })
+            .inc();
+    }
+
+    pub async fn mark_ready(&self) {
+        self.inner.write().await.ready = true;
+    }
+
+    pub async fn is_ready(&self) -> bool {
+        self.inner.read().await.ready
+    }
+
+    pub async fn render_openmetrics(&self) -> String {
+        let guard = self.inner.read().await;
+        let mut out = String::new();
+        encode(&mut out, &guard.registry).expect("encode prometheus metrics");
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evaluator::{UpgradeCategory, UpgradeKind};
+    use crate::registry::BrokenReason;
+
+    #[tokio::test]
+    async fn retains_findings_for_three_transient_failures_and_drops_on_fourth() {
+        let state = MetricsState::new();
+        let key = TargetKey {
+            kind: UpgradeKind::Helm,
+            app: "authentik".to_string(),
+            name: "authentik".to_string(),
+            constraint: "^2025.2".to_string(),
+        };
+        let finding = UpgradeFinding {
+            app: "authentik".to_string(),
+            kind: UpgradeKind::Helm,
+            name: "authentik".to_string(),
+            constraint: "^2025.2".to_string(),
+            category: UpgradeCategory::Major,
+            current: "2025.2.4".to_string(),
+            latest: "2026.2.1".to_string(),
+            current_major: 2025,
+            latest_major: 2026,
+        };
+
+        let r0 = state
+            .apply_scan_results(
+                vec![TargetEvaluation {
+                    key: key.clone(),
+                    kind: UpgradeKind::Helm,
+                    result: TargetEvalResult::Finding(Some(finding)),
+                }],
+                1,
+                0,
+                0.5,
+                1000,
+            )
+            .await;
+        assert_eq!(r0.upgrades.len(), 1);
+
+        for attempt in 1..=3 {
+            let r = state
+                .apply_scan_results(
+                    vec![TargetEvaluation {
+                        key: key.clone(),
+                        kind: UpgradeKind::Helm,
+                        result: TargetEvalResult::TransientError(ScanErrorRecord {
+                            source: ErrorSource::Helm,
+                            target: "authentik".to_string(),
+                            message: "HTTP 500".to_string(),
+                        }),
+                    }],
+                    1,
+                    0,
+                    0.2,
+                    1000 + attempt,
+                )
+                .await;
+            assert_eq!(r.upgrades.len(), 1, "should retain on failure #{attempt}");
+        }
+
+        let r4 = state
+            .apply_scan_results(
+                vec![TargetEvaluation {
+                    key: key.clone(),
+                    kind: UpgradeKind::Helm,
+                    result: TargetEvalResult::TransientError(ScanErrorRecord {
+                        source: ErrorSource::Helm,
+                        target: "authentik".to_string(),
+                        message: "HTTP 500".to_string(),
+                    }),
+                }],
+                1,
+                0,
+                0.2,
+                1004,
+            )
+            .await;
+        assert_eq!(r4.upgrades.len(), 0, "should drop on 4th failure");
+
+        let text = state.render_openmetrics().await;
+        assert!(text.contains("argo_upgrade_exporter_errors_total{source=\"helm\"} 4"));
+        assert!(!text.contains("_total_total"));
+    }
+
+    #[tokio::test]
+    async fn emits_anti_churn_labels_broken_refs_and_prunes_vanished_targets() {
+        let state = MetricsState::new();
+        let up_key = TargetKey {
+            kind: UpgradeKind::Image,
+            app: "media".to_string(),
+            name: "ghcr.io/org/app".to_string(),
+            constraint: "^1.0".to_string(),
+        };
+        let br_key = TargetKey {
+            kind: UpgradeKind::Image,
+            app: "broken".to_string(),
+            name: "ghcr.io/org/missing".to_string(),
+            constraint: "^1.0".to_string(),
+        };
+
+        state
+            .apply_scan_results(
+                vec![
+                    TargetEvaluation {
+                        key: up_key.clone(),
+                        kind: UpgradeKind::Image,
+                        result: TargetEvalResult::Finding(Some(UpgradeFinding {
+                            app: "media".to_string(),
+                            kind: UpgradeKind::Image,
+                            name: "ghcr.io/org/app".to_string(),
+                            constraint: "^1.0".to_string(),
+                            category: UpgradeCategory::Major,
+                            current: "1.2.3".to_string(),
+                            latest: "2.0.1".to_string(),
+                            current_major: 1,
+                            latest_major: 2,
+                        })),
+                    },
+                    TargetEvaluation {
+                        key: br_key.clone(),
+                        kind: UpgradeKind::Image,
+                        result: TargetEvalResult::Broken(BrokenRefFinding {
+                            app: "broken".to_string(),
+                            image: "ghcr.io/org/missing".to_string(),
+                            constraint: "^1.0".to_string(),
+                            reason: BrokenReason::Http404,
+                        }),
+                    },
+                ],
+                0,
+                2,
+                0.75,
+                2000,
+            )
+            .await;
+
+        let text = state.render_openmetrics().await;
+        let available_line = text
+            .lines()
+            .find(|l| l.starts_with("argo_upgrade_available{"))
+            .expect("argo_upgrade_available sample present");
+        assert!(!available_line.contains("current="));
+        assert!(!available_line.contains("latest="));
+        assert!(available_line.contains("current_major=\"1\""));
+        assert!(available_line.contains("latest_major=\"2\""));
+
+        let info_line = text
+            .lines()
+            .find(|l| l.starts_with("argo_upgrade_info{"))
+            .expect("argo_upgrade_info sample present");
+        assert!(info_line.contains("current=\"1.2.3\""));
+        assert!(info_line.contains("latest=\"2.0.1\""));
+
+        assert!(text.contains(
+            "argo_image_updater_ref_broken{app=\"broken\",image=\"ghcr.io/org/missing\",constraint=\"^1.0\",reason=\"http_404\"} 1"
+        ));
+        assert!(text.contains("argo_upgrade_exporter_tracked_total{kind=\"helm\"} 0"));
+        assert!(text.contains("argo_upgrade_exporter_tracked_total{kind=\"image\"} 2"));
+
+        // Vanished target is pruned immediately when not in active_keys
+        let r_pruned = state.apply_scan_results(vec![], 0, 0, 0.1, 2001).await;
+        assert!(r_pruned.upgrades.is_empty());
+        assert!(r_pruned.broken_refs.is_empty());
+    }
+}
