@@ -48,6 +48,13 @@ fn prometheusrule_and_alertmanager_match_spec_labels_and_intervals() {
     for r in rules {
         assert_eq!(r["labels"]["notify_channel"], "telegram-low");
         assert_eq!(r["labels"]["severity"], "low");
+        let expr = r["expr"].as_str().expect("rule expr string");
+        assert!(
+            expr.contains("max without (pod, instance)"),
+            "rule {} expr must strip pod and instance: {expr}",
+            r["alert"].as_str().unwrap_or("<unknown>")
+        );
+        assert_eq!(r["keep_firing_for"], "10m");
     }
 
     let route_yaml: Value = serde_yaml::from_str(

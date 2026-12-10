@@ -8,8 +8,9 @@ spec:
     - name: argo-upgrade-exporter.rules
       rules:
         - alert: ArgoMajorUpgradeAvailable
-          expr: argo_upgrade_available{category="major"} == 1
+          expr: max without (pod, instance) (argo_upgrade_available{category="major"}) == 1
           for: 30m
+          keep_firing_for: 10m
           labels:
             notify_channel: telegram-low
             severity: low
@@ -17,8 +18,9 @@ spec:
             summary: >-
               {{ $labels.app }} ({{ $labels.kind }} {{ $labels.name }}): {{ with printf "argo_upgrade_info{app=%q,kind=%q,name=%q,constraint=%q}" $labels.app $labels.kind $labels.name $labels.constraint | query }}{{ with first . }}{{ .Labels.current }} -> {{ .Labels.latest }}{{ end }}{{ end }} (constraint {{ $labels.constraint }})
         - alert: ArgoPinnedChartBehind
-          expr: argo_upgrade_available{category="pinned_behind"} == 1
+          expr: max without (pod, instance) (argo_upgrade_available{category="pinned_behind"}) == 1
           for: 30m
+          keep_firing_for: 10m
           labels:
             notify_channel: telegram-low
             severity: low
@@ -26,8 +28,9 @@ spec:
             summary: >-
               {{ $labels.app }} (chart {{ $labels.name }}): {{ with printf "argo_upgrade_info{app=%q,kind=%q,name=%q,constraint=%q}" $labels.app $labels.kind $labels.name $labels.constraint | query }}{{ with first . }}{{ .Labels.current }} -> {{ .Labels.latest }}{{ end }}{{ end }} (pinned {{ $labels.constraint }})
         - alert: ArgoImageUpdaterRefBroken
-          expr: argo_image_updater_ref_broken == 1
+          expr: max without (pod, instance) (argo_image_updater_ref_broken) == 1
           for: 1h
+          keep_firing_for: 10m
           labels:
             notify_channel: telegram-low
             severity: low
@@ -35,8 +38,9 @@ spec:
             summary: >-
               {{ $labels.app }} ({{ $labels.image }}, constraint {{ $labels.constraint }}): broken ImageUpdater ref ({{ $labels.reason }})
         - alert: ArgoUpgradeExporterStale
-          expr: time() - argo_upgrade_exporter_last_success_timestamp_seconds > 129600
+          expr: time() - max without (pod, instance) (argo_upgrade_exporter_last_success_timestamp_seconds) > 129600
           for: 1h
+          keep_firing_for: 10m
           labels:
             notify_channel: telegram-low
             severity: low
