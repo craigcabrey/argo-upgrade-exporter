@@ -63,6 +63,10 @@ fn prometheusrule_and_alertmanager_match_spec_labels_and_intervals() {
     let values_yaml: Value =
         serde_yaml::from_str(&fs::read_to_string("deploy/values.yaml").unwrap()).unwrap();
     let container = &values_yaml["controllers"]["argo-upgrade-exporter"]["containers"]["app"];
+    assert_eq!(
+        container["image"]["repository"],
+        "ghcr.io/craigcabrey/argo-upgrade-exporter"
+    );
     assert_eq!(container["securityContext"]["runAsNonRoot"], true);
     assert_eq!(
         container["securityContext"]["allowPrivilegeEscalation"],

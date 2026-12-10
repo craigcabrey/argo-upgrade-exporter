@@ -22,10 +22,18 @@ Endpoints:
 - `GET /healthz` — Liveness probe (`200 OK`)
 - `GET /readyz` — Readiness probe (`503` until first scan completes, `200` thereafter)
 
-## Multi-Arch Container Build
+## Container Image & CI/CD
+
+Multi-arch container images (`linux/amd64`, `linux/arm64`) are built natively and published to GitHub Container Registry via [`.github/workflows/build.yaml`](.github/workflows/build.yaml) on every push to `main` and `v*` tag:
 
 ```bash
-docker buildx build --platform linux/amd64,linux/arm64 -t argo-upgrade-exporter:latest .
+docker pull ghcr.io/craigcabrey/argo-upgrade-exporter:latest
+```
+
+To build locally with Buildx:
+
+```bash
+docker buildx build --platform linux/amd64,linux/arm64 -t ghcr.io/craigcabrey/argo-upgrade-exporter:latest .
 ```
 
 ## Kubernetes Deployment (`deploy/`)

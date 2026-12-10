@@ -9,7 +9,7 @@ controllers:
     containers:
       app:
         image:
-          repository: argo-upgrade-exporter
+          repository: ghcr.io/craigcabrey/argo-upgrade-exporter
           tag: latest
           pullPolicy: IfNotPresent
         env:
