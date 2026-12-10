@@ -30,7 +30,6 @@ jobs:
 
   build:
     needs: test
-    if: github.event_name != 'pull_request' || matrix.arch == 'amd64'
     permissions:
       contents: read
       packages: write
