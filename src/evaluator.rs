@@ -554,12 +554,8 @@ pub async fn evaluate_image_target(
                 current_major: current_ver.major,
                 latest_major: candidate.major,
             };
-            let tracked = build_image_tracked(
-                target,
-                &img_ref.display_name,
-                &current_ver,
-                Some(&finding),
-            );
+            let tracked =
+                build_image_tracked(target, &img_ref.display_name, &current_ver, Some(&finding));
             return TargetEvaluation {
                 key,
                 kind: UpgradeKind::Image,
@@ -835,10 +831,7 @@ mod tests {
                 assert_eq!(t.namespace, "authentik");
                 assert_eq!(t.latest, "2026.2.1");
                 assert_eq!(t.upgrade_category, Some(UpgradeCategory::Major));
-                assert_eq!(
-                    t.repo_url.as_deref(),
-                    Some("https://charts.goauthentik.io")
-                );
+                assert_eq!(t.repo_url.as_deref(), Some("https://charts.goauthentik.io"));
             }
             other => panic!("unexpected result: {other:?}"),
         }

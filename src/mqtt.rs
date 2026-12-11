@@ -1,7 +1,5 @@
 use crate::config::MqttConfig;
-use crate::evaluator::{
-    BrokenRefFinding, ScanReport, TrackedTarget, UpgradeCategory, UpgradeKind,
-};
+use crate::evaluator::{BrokenRefFinding, ScanReport, TrackedTarget, UpgradeCategory, UpgradeKind};
 use crate::metrics::MetricsState;
 use chrono::{DateTime, Utc};
 use rumqttc::{
@@ -75,7 +73,8 @@ pub fn fnv1a_64_hex8(parts: &[&str]) -> String {
 
 pub fn short_image_name(name: &str) -> String {
     if let Some((first, rest)) = name.split_once('/') {
-        if !rest.is_empty() && (first.contains('.') || first.contains(':') || first == "localhost") {
+        if !rest.is_empty() && (first.contains('.') || first.contains(':') || first == "localhost")
+        {
             return rest.to_string();
         }
     }
@@ -275,12 +274,7 @@ fn target_release_summary(t: &TrackedTarget) -> String {
     truncate_chars(&raw, 255)
 }
 
-fn push_hub_sensor(
-    snapshot: &mut HaSnapshot,
-    prefix: &str,
-    base: &str,
-    spec: HubSensorSpec<'_>,
-) {
+fn push_hub_sensor(snapshot: &mut HaSnapshot, prefix: &str, base: &str, spec: HubSensorSpec<'_>) {
     let discovery_topic = format!("{prefix}/sensor/{HUB_ID}/{}/config", spec.object_id);
     let state_topic = format!("{base}/hub/{}/state", spec.object_id);
     let attrs_topic = spec
@@ -420,7 +414,8 @@ pub fn build_ha_snapshot(report: &ScanReport, cfg: &MqttConfig) -> HaSnapshot {
 
     for app in diag_apps {
         let (app_slug, dev) = get_app_device(&app);
-        let discovery_topic = format!("{prefix}/binary_sensor/argo_cd_{app_slug}/broken_refs/config");
+        let discovery_topic =
+            format!("{prefix}/binary_sensor/argo_cd_{app_slug}/broken_refs/config");
         let state_topic = format!("{base}/app/{app_slug}/broken_refs/state");
         let attrs_topic = format!("{base}/app/{app_slug}/broken_refs/attributes");
 

@@ -98,17 +98,9 @@ pub struct Config {
     pub mqtt_password: Option<String>,
     #[arg(long, env = "MQTT_CLIENT_ID", default_value = "argo-upgrade-exporter")]
     pub mqtt_client_id: String,
-    #[arg(
-        long,
-        env = "MQTT_DISCOVERY_PREFIX",
-        default_value = "homeassistant"
-    )]
+    #[arg(long, env = "MQTT_DISCOVERY_PREFIX", default_value = "homeassistant")]
     pub mqtt_discovery_prefix: String,
-    #[arg(
-        long,
-        env = "MQTT_BASE_TOPIC",
-        default_value = "argo_upgrade_exporter"
-    )]
+    #[arg(long, env = "MQTT_BASE_TOPIC", default_value = "argo_upgrade_exporter")]
     pub mqtt_base_topic: String,
     #[arg(
         long,
@@ -312,8 +304,9 @@ mod tests {
         assert!(!mqtt_dbg.contains("top-secret-value"));
         assert!(mqtt_dbg.contains("password: Some(\"[REDACTED]\")"));
 
-        let cfg_no_pw = Config::try_parse_from(["argo-upgrade-exporter", "--mqtt-host", "broker.local"])
-            .expect("parse without password");
+        let cfg_no_pw =
+            Config::try_parse_from(["argo-upgrade-exporter", "--mqtt-host", "broker.local"])
+                .expect("parse without password");
         let cfg_no_pw_dbg = format!("{cfg_no_pw:?}");
         assert!(cfg_no_pw_dbg.contains("mqtt_password: None"));
         let mqtt_no_pw_dbg = format!("{:?}", cfg_no_pw.mqtt_config().unwrap());

@@ -312,7 +312,11 @@ async fn scanner_syncs_ha_discovery_states_pruning_and_republish() {
         let attrs_json: Value = serde_json::from_slice(retained.get(attrs_topic).unwrap()).unwrap();
 
         let summary = state_json["release_summary"].as_str().unwrap();
-        assert!(summary.len() <= 255, "release_summary len {}", summary.len());
+        assert!(
+            summary.len() <= 255,
+            "release_summary len {}",
+            summary.len()
+        );
         assert!(summary.chars().count() <= 255);
 
         match attrs_json["app"].as_str().unwrap() {
@@ -475,9 +479,9 @@ async fn scanner_syncs_ha_discovery_states_pruning_and_republish() {
     assert!(repub_msgs
         .iter()
         .any(|m| m.topic == "argo_upgrade_exporter/status" && m.retain && m.payload == b"online"));
-    assert!(repub_msgs
-        .iter()
-        .any(|m| m.topic.starts_with("homeassistant/update/argo_cd_authentik/")));
+    assert!(repub_msgs.iter().any(|m| m
+        .topic
+        .starts_with("homeassistant/update/argo_cd_authentik/")));
     assert!(repub_msgs
         .iter()
         .any(|m| m.topic == "argo_upgrade_exporter/hub/pending_upgrades/state"));
