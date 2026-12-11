@@ -1,6 +1,6 @@
 use crate::evaluator::{
     BrokenRefFinding, ErrorSource, ScanErrorRecord, ScanReport, TargetEvalResult, TargetEvaluation,
-    TargetKey, UpgradeFinding,
+    TargetKey, TrackedTarget, UpgradeFinding, UpgradeKind,
 };
 use crate::k8s::K8sError;
 use prometheus_client::encoding::text::encode;
@@ -54,6 +54,7 @@ struct ErrorLabels {
 
 #[derive(Clone, Debug, Default)]
 struct CachedTargetState {
+    tracked: Option<TrackedTarget>,
     upgrade: Option<UpgradeFinding>,
     broken: Option<BrokenRefFinding>,
     consecutive_transient_failures: u32,
@@ -159,15 +160,20 @@ impl MetricsState {
 
         let mut active_keys = HashSet::with_capacity(evals.len());
         let mut scan_errors: Vec<ScanErrorRecord> = Vec::new();
+        let mut image_updater_apps: Vec<String> = Vec::new();
 
         for eval in evals {
             active_keys.insert(eval.key.clone());
+            if eval.kind == UpgradeKind::Image {
+                image_updater_apps.push(eval.key.app.clone());
+            }
             match eval.result {
-                TargetEvalResult::Finding(opt_finding) => {
+                TargetEvalResult::Evaluated { tracked, upgrade } => {
                     guard.cached_targets.insert(
                         eval.key,
                         CachedTargetState {
-                            upgrade: opt_finding,
+                            tracked,
+                            upgrade,
                             broken: None,
                             consecutive_transient_failures: 0,
                         },
@@ -177,6 +183,7 @@ impl MetricsState {
                     guard.cached_targets.insert(
                         eval.key,
                         CachedTargetState {
+                            tracked: None,
                             upgrade: None,
                             broken: Some(broken),
                             consecutive_transient_failures: 0,
@@ -214,10 +221,17 @@ impl MetricsState {
         guard.ref_broken.clear();
         guard.tracked_total.clear();
 
+        image_updater_apps.sort();
+        image_updater_apps.dedup();
+
         let mut upgrades = Vec::new();
         let mut broken_refs = Vec::new();
+        let mut tracked_targets = Vec::new();
 
         for cached in guard.cached_targets.values() {
+            if let Some(tr) = &cached.tracked {
+                tracked_targets.push(tr.clone());
+            }
             if let Some(up) = &cached.upgrade {
                 upgrades.push(up.clone());
             }
@@ -225,6 +239,15 @@ impl MetricsState {
                 broken_refs.push(br.clone());
             }
         }
+
+        tracked_targets.sort_by(|a, b| {
+            (&a.app, &a.name, &a.kind, &a.constraint).cmp(&(
+                &b.app,
+                &b.name,
+                &b.kind,
+                &b.constraint,
+            ))
+        });
 
         upgrades.sort_by(|a, b| {
             (&a.app, &a.name, &a.kind, &a.constraint).cmp(&(
@@ -316,17 +339,27 @@ impl MetricsState {
             tracked_image,
             duration_secs,
             timestamp_secs,
+            tracked_targets,
+            image_updater_apps,
         };
         guard.last_report = report.clone();
         report
     }
 
     pub async fn record_k8s_error(&self, _err: &K8sError) {
+        self.record_error(ErrorSource::K8s).await;
+    }
+
+    pub async fn record_mqtt_error(&self) {
+        self.record_error(ErrorSource::Mqtt).await;
+    }
+
+    async fn record_error(&self, source: ErrorSource) {
         let guard = self.inner.write().await;
         guard
             .errors
             .get_or_create(&ErrorLabels {
-                source: ErrorSource::K8s.as_str().to_string(),
+                source: source.as_str().to_string(),
             })
             .inc();
     }
@@ -374,12 +407,29 @@ mod tests {
             latest_major: 2026,
         };
 
+        let tracked = TrackedTarget {
+            app: "authentik".to_string(),
+            namespace: "authentik".to_string(),
+            kind: UpgradeKind::Helm,
+            name: "authentik".to_string(),
+            constraint: "^2025.2".to_string(),
+            current: "2025.2.4".to_string(),
+            latest: "2026.2.1".to_string(),
+            upgrade_category: Some(UpgradeCategory::Major),
+            current_major: 2025,
+            latest_major: 2026,
+            repo_url: Some("https://charts.goauthentik.io".to_string()),
+        };
+
         let r0 = state
             .apply_scan_results(
                 vec![TargetEvaluation {
                     key: key.clone(),
                     kind: UpgradeKind::Helm,
-                    result: TargetEvalResult::Finding(Some(finding)),
+                    result: TargetEvalResult::Evaluated {
+                        tracked: Some(tracked),
+                        upgrade: Some(finding),
+                    },
                 }],
                 1,
                 0,
@@ -388,6 +438,7 @@ mod tests {
             )
             .await;
         assert_eq!(r0.upgrades.len(), 1);
+        assert_eq!(r0.tracked_targets.len(), 1);
 
         for attempt in 1..=3 {
             let r = state
@@ -408,6 +459,11 @@ mod tests {
                 )
                 .await;
             assert_eq!(r.upgrades.len(), 1, "should retain on failure #{attempt}");
+            assert_eq!(
+                r.tracked_targets.len(),
+                1,
+                "should retain tracked_targets on failure #{attempt}"
+            );
         }
 
         let r4 = state
@@ -428,9 +484,16 @@ mod tests {
             )
             .await;
         assert_eq!(r4.upgrades.len(), 0, "should drop on 4th failure");
+        assert_eq!(
+            r4.tracked_targets.len(),
+            0,
+            "should drop tracked_targets on 4th failure"
+        );
 
+        state.record_mqtt_error().await;
         let text = state.render_openmetrics().await;
         assert!(text.contains("argo_upgrade_exporter_errors_total{source=\"helm\"} 4"));
+        assert!(text.contains("argo_upgrade_exporter_errors_total{source=\"mqtt\"} 1"));
         assert!(!text.contains("_total_total"));
     }
 
@@ -450,23 +513,38 @@ mod tests {
             constraint: "^1.0".to_string(),
         };
 
-        state
+        let r_initial = state
             .apply_scan_results(
                 vec![
                     TargetEvaluation {
                         key: up_key.clone(),
                         kind: UpgradeKind::Image,
-                        result: TargetEvalResult::Finding(Some(UpgradeFinding {
-                            app: "media".to_string(),
-                            kind: UpgradeKind::Image,
-                            name: "ghcr.io/org/app".to_string(),
-                            constraint: "^1.0".to_string(),
-                            category: UpgradeCategory::Major,
-                            current: "1.2.3".to_string(),
-                            latest: "2.0.1".to_string(),
-                            current_major: 1,
-                            latest_major: 2,
-                        })),
+                        result: TargetEvalResult::Evaluated {
+                            tracked: Some(TrackedTarget {
+                                app: "media".to_string(),
+                                namespace: "media".to_string(),
+                                kind: UpgradeKind::Image,
+                                name: "ghcr.io/org/app".to_string(),
+                                constraint: "^1.0".to_string(),
+                                current: "1.2.3".to_string(),
+                                latest: "2.0.1".to_string(),
+                                upgrade_category: Some(UpgradeCategory::Major),
+                                current_major: 1,
+                                latest_major: 2,
+                                repo_url: None,
+                            }),
+                            upgrade: Some(UpgradeFinding {
+                                app: "media".to_string(),
+                                kind: UpgradeKind::Image,
+                                name: "ghcr.io/org/app".to_string(),
+                                constraint: "^1.0".to_string(),
+                                category: UpgradeCategory::Major,
+                                current: "1.2.3".to_string(),
+                                latest: "2.0.1".to_string(),
+                                current_major: 1,
+                                latest_major: 2,
+                            }),
+                        },
                     },
                     TargetEvaluation {
                         key: br_key.clone(),
@@ -485,6 +563,11 @@ mod tests {
                 2000,
             )
             .await;
+        assert_eq!(r_initial.tracked_targets.len(), 1);
+        assert_eq!(
+            r_initial.image_updater_apps,
+            vec!["broken".to_string(), "media".to_string()]
+        );
 
         let text = state.render_openmetrics().await;
         let available_line = text
@@ -513,6 +596,8 @@ mod tests {
         let r_pruned = state.apply_scan_results(vec![], 0, 0, 0.1, 2001).await;
         assert!(r_pruned.upgrades.is_empty());
         assert!(r_pruned.broken_refs.is_empty());
+        assert!(r_pruned.tracked_targets.is_empty());
+        assert!(r_pruned.image_updater_apps.is_empty());
     }
 
     #[tokio::test]
@@ -526,17 +611,32 @@ mod tests {
                 constraint: "1.x".to_string(),
             },
             kind: UpgradeKind::Image,
-            result: TargetEvalResult::Finding(Some(UpgradeFinding {
-                app: app.to_string(),
-                kind: UpgradeKind::Image,
-                name: name.to_string(),
-                constraint: "1.x".to_string(),
-                category: UpgradeCategory::Major,
-                current: "1.0.0".to_string(),
-                latest: "2.0.0".to_string(),
-                current_major: 1,
-                latest_major: 2,
-            })),
+            result: TargetEvalResult::Evaluated {
+                tracked: Some(TrackedTarget {
+                    app: app.to_string(),
+                    namespace: "default".to_string(),
+                    kind: UpgradeKind::Image,
+                    name: name.to_string(),
+                    constraint: "1.x".to_string(),
+                    current: "1.0.0".to_string(),
+                    latest: "2.0.0".to_string(),
+                    upgrade_category: Some(UpgradeCategory::Major),
+                    current_major: 1,
+                    latest_major: 2,
+                    repo_url: None,
+                }),
+                upgrade: Some(UpgradeFinding {
+                    app: app.to_string(),
+                    kind: UpgradeKind::Image,
+                    name: name.to_string(),
+                    constraint: "1.x".to_string(),
+                    category: UpgradeCategory::Major,
+                    current: "1.0.0".to_string(),
+                    latest: "2.0.0".to_string(),
+                    current_major: 1,
+                    latest_major: 2,
+                }),
+            },
         };
         let make_br = |app: &str, image: &str| TargetEvaluation {
             key: TargetKey {
@@ -596,6 +696,22 @@ mod tests {
                 ("a-broken", "ghcr.io/a/a-missing"),
                 ("a-broken", "ghcr.io/a/z-missing"),
                 ("z-broken", "ghcr.io/z/missing"),
+            ]
+        );
+        let tr_pairs: Vec<(&str, &str)> = report
+            .tracked_targets
+            .iter()
+            .map(|t| (t.app.as_str(), t.name.as_str()))
+            .collect();
+        assert_eq!(tr_pairs, up_pairs);
+
+        assert_eq!(
+            report.image_updater_apps,
+            vec![
+                "a-broken".to_string(),
+                "alpha".to_string(),
+                "z-broken".to_string(),
+                "zeta".to_string(),
             ]
         );
     }

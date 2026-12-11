@@ -54,17 +54,20 @@ async fn healthz_readyz_and_metrics_follow_spec() {
                         constraint: "^2025.2".to_string(),
                     },
                     kind: UpgradeKind::Helm,
-                    result: TargetEvalResult::Finding(Some(UpgradeFinding {
-                        app: "authentik".to_string(),
-                        kind: UpgradeKind::Helm,
-                        name: "authentik".to_string(),
-                        constraint: "^2025.2".to_string(),
-                        category: UpgradeCategory::Major,
-                        current: "2025.2.4".to_string(),
-                        latest: "2026.2.1".to_string(),
-                        current_major: 2025,
-                        latest_major: 2026,
-                    })),
+                    result: TargetEvalResult::Evaluated {
+                        tracked: None,
+                        upgrade: Some(UpgradeFinding {
+                            app: "authentik".to_string(),
+                            kind: UpgradeKind::Helm,
+                            name: "authentik".to_string(),
+                            constraint: "^2025.2".to_string(),
+                            category: UpgradeCategory::Major,
+                            current: "2025.2.4".to_string(),
+                            latest: "2026.2.1".to_string(),
+                            current_major: 2025,
+                            latest_major: 2026,
+                        }),
+                    },
                 },
                 TargetEvaluation {
                     key: TargetKey {

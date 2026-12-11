@@ -51,6 +51,7 @@ pub enum ErrorSource {
     K8s,
     Helm,
     Registry,
+    Mqtt,
 }
 
 impl ErrorSource {
@@ -59,8 +60,24 @@ impl ErrorSource {
             Self::K8s => "k8s",
             Self::Helm => "helm",
             Self::Registry => "registry",
+            Self::Mqtt => "mqtt",
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TrackedTarget {
+    pub app: String,
+    pub namespace: String,
+    pub kind: UpgradeKind,
+    pub name: String,
+    pub constraint: String,
+    pub current: String,
+    pub latest: String,
+    pub upgrade_category: Option<UpgradeCategory>,
+    pub current_major: u64,
+    pub latest_major: u64,
+    pub repo_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -100,8 +117,12 @@ pub struct TargetKey {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum TargetEvalResult {
-    Finding(Option<UpgradeFinding>),
+    Evaluated {
+        tracked: Option<TrackedTarget>,
+        upgrade: Option<UpgradeFinding>,
+    },
     Broken(BrokenRefFinding),
     TransientError(ScanErrorRecord),
 }
@@ -122,6 +143,10 @@ pub struct ScanReport {
     pub tracked_image: u64,
     pub duration_secs: f64,
     pub timestamp_secs: i64,
+    #[serde(skip_serializing)]
+    pub tracked_targets: Vec<TrackedTarget>,
+    #[serde(skip_serializing)]
+    pub image_updater_apps: Vec<String>,
 }
 
 fn classify_helm_from_entries(target: &HelmTarget, entries: &[HelmChartEntry]) -> TargetEvaluation {
@@ -140,58 +165,78 @@ fn classify_helm_from_entries(target: &HelmTarget, entries: &[HelmChartEntry]) -
         return TargetEvaluation {
             key,
             kind: UpgradeKind::Helm,
-            result: TargetEvalResult::Finding(None),
+            result: TargetEvalResult::Evaluated {
+                tracked: None,
+                upgrade: None,
+            },
         };
     };
 
-    let Some(latest) = select_best_helm_candidate(entries, &current, &constraint) else {
-        return TargetEvaluation {
-            key,
-            kind: UpgradeKind::Helm,
-            result: TargetEvalResult::Finding(None),
-        };
-    };
+    let finding = select_best_helm_candidate(entries, &current, &constraint).and_then(|latest| {
+        if constraint.is_exact() {
+            if latest > current {
+                Some(UpgradeFinding {
+                    app: target.app.clone(),
+                    kind: UpgradeKind::Helm,
+                    name: target.chart.clone(),
+                    constraint: target.target_revision.clone(),
+                    category: UpgradeCategory::PinnedBehind,
+                    current: current.raw.clone(),
+                    latest: latest.raw.clone(),
+                    current_major: current.major,
+                    latest_major: latest.major,
+                })
+            } else {
+                None
+            }
+        } else if constraint.is_range() {
+            if latest.major > current.major && !constraint.matches(&latest) {
+                Some(UpgradeFinding {
+                    app: target.app.clone(),
+                    kind: UpgradeKind::Helm,
+                    name: target.chart.clone(),
+                    constraint: target.target_revision.clone(),
+                    category: UpgradeCategory::Major,
+                    current: current.raw.clone(),
+                    latest: latest.raw.clone(),
+                    current_major: current.major,
+                    latest_major: latest.major,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    });
 
-    let finding = if constraint.is_exact() {
-        if latest > current {
-            Some(UpgradeFinding {
-                app: target.app.clone(),
-                kind: UpgradeKind::Helm,
-                name: target.chart.clone(),
-                constraint: target.target_revision.clone(),
-                category: UpgradeCategory::PinnedBehind,
-                current: current.raw.clone(),
-                latest: latest.raw.clone(),
-                current_major: current.major,
-                latest_major: latest.major,
-            })
-        } else {
-            None
-        }
-    } else if constraint.is_range() {
-        if latest.major > current.major && !constraint.matches(&latest) {
-            Some(UpgradeFinding {
-                app: target.app.clone(),
-                kind: UpgradeKind::Helm,
-                name: target.chart.clone(),
-                constraint: target.target_revision.clone(),
-                category: UpgradeCategory::Major,
-                current: current.raw.clone(),
-                latest: latest.raw.clone(),
-                current_major: current.major,
-                latest_major: latest.major,
-            })
-        } else {
-            None
-        }
-    } else {
-        None
+    let tracked = TrackedTarget {
+        app: target.app.clone(),
+        namespace: target.namespace.clone(),
+        kind: UpgradeKind::Helm,
+        name: target.chart.clone(),
+        constraint: target.target_revision.clone(),
+        current: current.raw.clone(),
+        latest: finding
+            .as_ref()
+            .map(|f| f.latest.clone())
+            .unwrap_or_else(|| current.raw.clone()),
+        upgrade_category: finding.as_ref().map(|f| f.category),
+        current_major: current.major,
+        latest_major: finding
+            .as_ref()
+            .map(|f| f.latest_major)
+            .unwrap_or(current.major),
+        repo_url: Some(target.repo_url.clone()),
     };
 
     TargetEvaluation {
         key,
         kind: UpgradeKind::Helm,
-        result: TargetEvalResult::Finding(finding),
+        result: TargetEvalResult::Evaluated {
+            tracked: Some(tracked),
+            upgrade: finding,
+        },
     }
 }
 
@@ -279,6 +324,29 @@ fn is_legacy_candidate(
     false
 }
 
+fn build_image_tracked(
+    target: &ImageTarget,
+    display_name: &str,
+    current_ver: &FlexVersion,
+    finding: Option<&UpgradeFinding>,
+) -> TrackedTarget {
+    TrackedTarget {
+        app: target.app.clone(),
+        namespace: target.namespace.clone(),
+        kind: UpgradeKind::Image,
+        name: display_name.to_string(),
+        constraint: target.constraint.clone(),
+        current: current_ver.raw.clone(),
+        latest: finding
+            .map(|f| f.latest.clone())
+            .unwrap_or_else(|| current_ver.raw.clone()),
+        upgrade_category: finding.map(|f| f.category),
+        current_major: current_ver.major,
+        latest_major: finding.map(|f| f.latest_major).unwrap_or(current_ver.major),
+        repo_url: None,
+    }
+}
+
 pub async fn evaluate_image_target(
     target: &ImageTarget,
     registry: &RegistryClient,
@@ -314,7 +382,10 @@ pub async fn evaluate_image_target(
         return TargetEvaluation {
             key,
             kind: UpgradeKind::Image,
-            result: TargetEvalResult::Finding(None),
+            result: TargetEvalResult::Evaluated {
+                tracked: None,
+                upgrade: None,
+            },
         };
     }
 
@@ -374,7 +445,10 @@ pub async fn evaluate_image_target(
         return TargetEvaluation {
             key,
             kind: UpgradeKind::Image,
-            result: TargetEvalResult::Finding(None),
+            result: TargetEvalResult::Evaluated {
+                tracked: None,
+                upgrade: None,
+            },
         };
     };
 
@@ -407,10 +481,14 @@ pub async fn evaluate_image_target(
     }
 
     if best_per_major.is_empty() {
+        let tracked = build_image_tracked(target, &img_ref.display_name, &current_ver, None);
         return TargetEvaluation {
             key,
             kind: UpgradeKind::Image,
-            result: TargetEvalResult::Finding(None),
+            result: TargetEvalResult::Evaluated {
+                tracked: Some(tracked),
+                upgrade: None,
+            },
         };
     }
 
@@ -429,10 +507,14 @@ pub async fn evaluate_image_target(
             };
         }
         Err(_) => {
+            let tracked = build_image_tracked(target, &img_ref.display_name, &current_ver, None);
             return TargetEvaluation {
                 key,
                 kind: UpgradeKind::Image,
-                result: TargetEvalResult::Finding(None),
+                result: TargetEvalResult::Evaluated {
+                    tracked: Some(tracked),
+                    upgrade: None,
+                },
             };
         }
     };
@@ -461,28 +543,42 @@ pub async fn evaluate_image_target(
         };
 
         if !is_legacy_candidate(&cand_meta, &current_meta, latest_meta.as_ref()) {
+            let finding = UpgradeFinding {
+                app: target.app.clone(),
+                kind: UpgradeKind::Image,
+                name: img_ref.display_name.clone(),
+                constraint: target.constraint.clone(),
+                category: UpgradeCategory::Major,
+                current: current_ver.raw.clone(),
+                latest: candidate.raw,
+                current_major: current_ver.major,
+                latest_major: candidate.major,
+            };
+            let tracked = build_image_tracked(
+                target,
+                &img_ref.display_name,
+                &current_ver,
+                Some(&finding),
+            );
             return TargetEvaluation {
                 key,
                 kind: UpgradeKind::Image,
-                result: TargetEvalResult::Finding(Some(UpgradeFinding {
-                    app: target.app.clone(),
-                    kind: UpgradeKind::Image,
-                    name: img_ref.display_name.clone(),
-                    constraint: target.constraint.clone(),
-                    category: UpgradeCategory::Major,
-                    current: current_ver.raw.clone(),
-                    latest: candidate.raw,
-                    current_major: current_ver.major,
-                    latest_major: candidate.major,
-                })),
+                result: TargetEvalResult::Evaluated {
+                    tracked: Some(tracked),
+                    upgrade: Some(finding),
+                },
             };
         }
     }
 
+    let tracked = build_image_tracked(target, &img_ref.display_name, &current_ver, None);
     TargetEvaluation {
         key,
         kind: UpgradeKind::Image,
-        result: TargetEvalResult::Finding(None),
+        result: TargetEvalResult::Evaluated {
+            tracked: Some(tracked),
+            upgrade: None,
+        },
     }
 }
 
@@ -594,7 +690,10 @@ impl<D: K8sDiscoverer> Scanner<D> {
                         evaluations.push(TargetEvaluation {
                             key,
                             kind: UpgradeKind::Helm,
-                            result: TargetEvalResult::Finding(None),
+                            result: TargetEvalResult::Evaluated {
+                                tracked: None,
+                                upgrade: None,
+                            },
                         });
                     }
                 }
@@ -724,12 +823,22 @@ mod tests {
         ];
         let eval = evaluate_helm_target(&target_major, &entries);
         match eval.result {
-            TargetEvalResult::Finding(Some(f)) => {
+            TargetEvalResult::Evaluated {
+                tracked: Some(t),
+                upgrade: Some(f),
+            } => {
                 assert_eq!(f.category, UpgradeCategory::Major);
                 assert_eq!(f.current, "2025.2.4");
                 assert_eq!(f.latest, "2026.2.1");
                 assert_eq!(f.current_major, 2025);
                 assert_eq!(f.latest_major, 2026);
+                assert_eq!(t.namespace, "authentik");
+                assert_eq!(t.latest, "2026.2.1");
+                assert_eq!(t.upgrade_category, Some(UpgradeCategory::Major));
+                assert_eq!(
+                    t.repo_url.as_deref(),
+                    Some("https://charts.goauthentik.io")
+                );
             }
             other => panic!("unexpected result: {other:?}"),
         }
@@ -755,9 +864,36 @@ mod tests {
         ];
         let eval_pin = evaluate_helm_target(&target_pin, &pin_entries);
         match eval_pin.result {
-            TargetEvalResult::Finding(Some(f)) => {
+            TargetEvalResult::Evaluated {
+                tracked: Some(t),
+                upgrade: Some(f),
+            } => {
                 assert_eq!(f.category, UpgradeCategory::PinnedBehind);
                 assert_eq!(f.latest, "1.21.4");
+                assert_eq!(t.upgrade_category, Some(UpgradeCategory::PinnedBehind));
+                assert_eq!(t.latest, "1.21.4");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+
+        let target_current = HelmTarget {
+            app: "multus".to_string(),
+            namespace: "kube-system".to_string(),
+            repo_url: "https://charts.example.io".to_string(),
+            chart: "multus".to_string(),
+            target_revision: "1.21.4".to_string(),
+            current_revision: Some("1.21.4".to_string()),
+            is_oci: false,
+        };
+        let eval_current = evaluate_helm_target(&target_current, &pin_entries);
+        match eval_current.result {
+            TargetEvalResult::Evaluated {
+                tracked: Some(t),
+                upgrade: None,
+            } => {
+                assert_eq!(t.current, "1.21.4");
+                assert_eq!(t.latest, "1.21.4");
+                assert_eq!(t.upgrade_category, None);
             }
             other => panic!("unexpected result: {other:?}"),
         }
@@ -819,7 +955,19 @@ mod tests {
         };
 
         let eval = evaluate_image_target(&target, &registry).await;
-        assert!(matches!(eval.result, TargetEvalResult::Finding(None)));
+        match eval.result {
+            TargetEvalResult::Evaluated {
+                tracked: Some(t),
+                upgrade: None,
+            } => {
+                assert_eq!(t.current, "4.0.11");
+                assert_eq!(t.latest, "4.0.11");
+                assert_eq!(t.upgrade_category, None);
+                assert_eq!(t.namespace, "media");
+                assert_eq!(t.repo_url, None);
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -883,12 +1031,19 @@ mod tests {
         };
         let eval_ok = evaluate_image_target(&ok_target, &registry).await;
         match eval_ok.result {
-            TargetEvalResult::Finding(Some(f)) => {
+            TargetEvalResult::Evaluated {
+                tracked: Some(t),
+                upgrade: Some(f),
+            } => {
                 assert_eq!(f.category, UpgradeCategory::Major);
                 assert_eq!(f.current, "1.2.0");
                 assert_eq!(f.latest, "2.0.1");
                 assert_eq!(f.current_major, 1);
                 assert_eq!(f.latest_major, 2);
+                assert_eq!(t.latest, "2.0.1");
+                assert_eq!(t.upgrade_category, Some(UpgradeCategory::Major));
+                assert_eq!(t.namespace, "apps");
+                assert_eq!(t.repo_url, None);
             }
             other => panic!("expected upgrade finding, got {other:?}"),
         }
@@ -1048,7 +1203,10 @@ mod tests {
         let eval_latest = evaluate_image_target(&latest_deployed, &registry).await;
         assert!(matches!(
             eval_latest.result,
-            TargetEvalResult::Finding(None)
+            TargetEvalResult::Evaluated {
+                tracked: None,
+                upgrade: None,
+            }
         ));
 
         let bad_constraint = ImageTarget {
@@ -1116,8 +1274,12 @@ mod tests {
         };
         let eval = evaluate_image_target(&target, &registry).await;
         match eval.result {
-            TargetEvalResult::Finding(Some(f)) => {
+            TargetEvalResult::Evaluated {
+                tracked: Some(t),
+                upgrade: Some(f),
+            } => {
                 assert_eq!(f.latest, "4.5.0");
+                assert_eq!(t.latest, "4.5.0");
             }
             other => panic!("expected 4.5.0 finding, got {other:?}"),
         }

@@ -3,6 +3,7 @@ use argo_upgrade_exporter::evaluator::{ScanReport, Scanner};
 use argo_upgrade_exporter::helm::HelmClient;
 use argo_upgrade_exporter::k8s::LiveK8sDiscoverer;
 use argo_upgrade_exporter::metrics::MetricsState;
+use argo_upgrade_exporter::mqtt::MqttHandle;
 use argo_upgrade_exporter::registry::RegistryClient;
 use argo_upgrade_exporter::server;
 use clap::Parser;
@@ -12,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::time::{interval_at, Instant, MissedTickBehavior};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 fn format_table(report: &ScanReport) -> String {
@@ -161,6 +162,9 @@ async fn main() -> ExitCode {
     ));
 
     if config.once {
+        if config.mqtt_config().is_some() {
+            debug!("MQTT configuration ignored in --once mode");
+        }
         match scanner.run_once().await {
             Ok(report) => {
                 match config.format {
@@ -199,20 +203,38 @@ async fn main() -> ExitCode {
     info!(addr = %config.listen_addr, interval = ?interval_dur, "starting argo-upgrade-exporter");
 
     let (tx, mut rx) = tokio::sync::watch::channel(false);
+    let mqtt = if let Some(mqtt_cfg) = config.mqtt_config() {
+        match MqttHandle::start(mqtt_cfg, metrics.clone(), rx.clone()) {
+            Ok(handle) => Some(Arc::new(handle)),
+            Err(err) => {
+                error!(error = %err, "failed to initialize MQTT client");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        None
+    };
+
     let scan_task = tokio::spawn({
         let scanner = scanner.clone();
         let metrics = metrics.clone();
+        let mqtt = mqtt.clone();
         async move {
             tokio::select! {
                 res = scanner.run_once() => {
                     match res {
-                        Ok(report) => info!(
-                            upgrades = report.upgrades.len(),
-                            broken = report.broken_refs.len(),
-                            errors = report.errors.len(),
-                            duration_secs = report.duration_secs,
-                            "initial scan completed"
-                        ),
+                        Ok(report) => {
+                            info!(
+                                upgrades = report.upgrades.len(),
+                                broken = report.broken_refs.len(),
+                                errors = report.errors.len(),
+                                duration_secs = report.duration_secs,
+                                "initial scan completed"
+                            );
+                            if let Some(mqtt) = &mqtt {
+                                mqtt.publish_report(&report).await;
+                            }
+                        }
                         Err(err) => {
                             warn!(error = %err, "initial scan failed during Kubernetes discovery");
                             metrics.mark_ready().await;
@@ -233,13 +255,18 @@ async fn main() -> ExitCode {
                         tokio::select! {
                             res = scanner.run_once() => {
                                 match res {
-                                    Ok(report) => info!(
-                                        upgrades = report.upgrades.len(),
-                                        broken = report.broken_refs.len(),
-                                        errors = report.errors.len(),
-                                        duration_secs = report.duration_secs,
-                                        "periodic scan completed"
-                                    ),
+                                    Ok(report) => {
+                                        info!(
+                                            upgrades = report.upgrades.len(),
+                                            broken = report.broken_refs.len(),
+                                            errors = report.errors.len(),
+                                            duration_secs = report.duration_secs,
+                                            "periodic scan completed"
+                                        );
+                                        if let Some(mqtt) = &mqtt {
+                                            mqtt.publish_report(&report).await;
+                                        }
+                                    }
                                     Err(err) => warn!(error = %err, "periodic scan failed during Kubernetes discovery"),
                                 }
                             }
@@ -264,6 +291,9 @@ async fn main() -> ExitCode {
     .await;
 
     let _ = scan_task.await;
+    if let Some(mqtt) = mqtt {
+        mqtt.shutdown().await;
+    }
     if let Err(err) = serve_res {
         error!(error = %err, "HTTP server exited with error");
         return ExitCode::from(1);
@@ -337,6 +367,7 @@ mod tests {
             tracked_image: 5,
             duration_secs: 1.5,
             timestamp_secs: 1_700_000_000,
+            ..Default::default()
         };
 
         let out = format_table(&report);
