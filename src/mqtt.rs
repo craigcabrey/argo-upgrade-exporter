@@ -8,6 +8,7 @@ use rumqttc::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, Mutex, Notify};
@@ -681,11 +682,15 @@ impl<T: MqttTransport> MqttSyncEngine<T> {
         format!("{}/status", self.cfg.base_topic)
     }
 
-    async fn publish_snapshot_and_prune(&mut self, snapshot: HaSnapshot) -> Result<(), MqttError> {
+    async fn publish_snapshot_and_prune(
+        &mut self,
+        snapshot: HaSnapshot,
+    ) -> Result<(usize, usize), MqttError> {
         self.transport
             .publish(self.status_topic(), b"online".to_vec(), true)
             .await?;
 
+        let message_count = snapshot.messages.len();
         for msg in snapshot.messages {
             self.transport
                 .publish(msg.topic, msg.payload, msg.retain)
@@ -699,28 +704,34 @@ impl<T: MqttTransport> MqttSyncEngine<T> {
             .map(|(key, topics)| (key.clone(), topics.clone()))
             .collect();
 
+        let mut pruned_count = 0usize;
         for (_key, topics) in &vanished {
             for topic in topics {
                 self.transport
                     .publish(topic.clone(), Vec::new(), true)
                     .await?;
+                pruned_count += 1;
             }
         }
 
         self.published = snapshot.entity_topics;
-        Ok(())
+        Ok((message_count, pruned_count))
     }
 
     pub async fn publish_report(&mut self, report: &ScanReport) -> Result<(), MqttError> {
         self.latest_report = Some(report.clone());
         let snapshot = build_ha_snapshot(report, &self.cfg);
-        self.publish_snapshot_and_prune(snapshot).await
+        let (messages, pruned) = self.publish_snapshot_and_prune(snapshot).await?;
+        info!(messages, pruned, "published Home Assistant MQTT snapshot");
+        Ok(())
     }
 
     pub async fn republish_latest(&mut self) -> Result<(), MqttError> {
         if let Some(report) = self.latest_report.clone() {
             let snapshot = build_ha_snapshot(&report, &self.cfg);
-            self.publish_snapshot_and_prune(snapshot).await
+            let (messages, pruned) = self.publish_snapshot_and_prune(snapshot).await?;
+            info!(messages, pruned, "published Home Assistant MQTT snapshot");
+            Ok(())
         } else {
             self.transport
                 .publish(self.status_topic(), b"online".to_vec(), true)
@@ -733,6 +744,18 @@ impl<T: MqttTransport> MqttSyncEngine<T> {
             .publish(self.status_topic(), b"offline".to_vec(), true)
             .await
     }
+}
+
+fn should_resync_on_ha_status(
+    ha_status_topic: &str,
+    topic: &str,
+    payload: &[u8],
+    retain: bool,
+) -> bool {
+    if topic != ha_status_topic || retain {
+        return false;
+    }
+    std::str::from_utf8(payload).map(str::trim) == Ok("online")
 }
 
 async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
@@ -769,6 +792,7 @@ impl MqttHandle {
         let mut options = MqttOptions::new(&cfg.client_id, &cfg.host, cfg.port);
         options.set_keep_alive(Duration::from_secs(30));
         options.set_clean_session(true);
+        options.set_inflight(1024);
         options.set_max_packet_size(256 * 1024, 256 * 1024);
         options.set_last_will(LastWill::new(
             format!("{}/status", cfg.base_topic),
@@ -796,16 +820,18 @@ impl MqttHandle {
             )));
         }
 
-        let (client, mut eventloop) = AsyncClient::new(options, 128);
+        let (client, mut eventloop) = AsyncClient::new(options, 1024);
         let transport = RumqttcTransport {
             client: client.clone(),
         };
         let engine = Arc::new(Mutex::new(MqttSyncEngine::new(cfg.clone(), transport)));
         let resync_notify = Arc::new(Notify::new());
+        let need_subscribe = Arc::new(AtomicBool::new(false));
         let (stop_tx, stop_rx) = watch::channel(false);
 
         let ha_status_topic = cfg.ha_status_topic.clone();
         let evt_notify = resync_notify.clone();
+        let evt_need_subscribe = need_subscribe.clone();
         let evt_metrics = metrics.clone();
         let mut evt_shutdown = shutdown_rx.clone();
         let mut evt_stop = stop_rx.clone();
@@ -823,12 +849,16 @@ impl MqttHandle {
                             Ok(Event::Incoming(Packet::ConnAck(_))) => {
                                 info!("MQTT connected to broker");
                                 backoff = Duration::from_secs(1);
+                                evt_need_subscribe.store(true, Ordering::Release);
                                 evt_notify.notify_one();
                             }
                             Ok(Event::Incoming(Packet::Publish(publish))) => {
-                                if publish.topic == ha_status_topic
-                                    && publish.payload.as_ref() == b"online"
-                                {
+                                if should_resync_on_ha_status(
+                                    &ha_status_topic,
+                                    &publish.topic,
+                                    publish.payload.as_ref(),
+                                    publish.retain,
+                                ) {
                                     info!(topic = %publish.topic, "Home Assistant came online, resyncing MQTT discovery");
                                     evt_notify.notify_one();
                                 }
@@ -860,6 +890,7 @@ impl MqttHandle {
         let resync_client = client.clone();
         let resync_engine = engine.clone();
         let resync_metrics = metrics.clone();
+        let resync_need_subscribe = need_subscribe;
         let resync_ha_topic = cfg.ha_status_topic;
         let mut resync_shutdown = shutdown_rx;
         let mut resync_stop = stop_rx;
@@ -873,9 +904,12 @@ impl MqttHandle {
                         if *resync_shutdown.borrow() || *resync_stop.borrow() {
                             break;
                         }
-                        if let Err(err) = resync_client.subscribe(&resync_ha_topic, QoS::AtLeastOnce).await {
-                            warn!(topic = %resync_ha_topic, error = %err, "failed to subscribe to HA status topic");
-                            resync_metrics.record_mqtt_error().await;
+                        if resync_need_subscribe.swap(false, Ordering::AcqRel) {
+                            if let Err(err) = resync_client.subscribe(&resync_ha_topic, QoS::AtLeastOnce).await {
+                                resync_need_subscribe.store(true, Ordering::Release);
+                                warn!(topic = %resync_ha_topic, error = %err, "failed to subscribe to HA status topic");
+                                resync_metrics.record_mqtt_error().await;
+                            }
                         }
                         let mut guard = resync_engine.lock().await;
                         if let Err(err) = guard.republish_latest().await {
@@ -982,5 +1016,20 @@ mod tests {
         assert_eq!(truncate_chars("hello world", 8), "hello...");
         assert_eq!(truncate_chars("héllo🚀world", 8), "héllo...");
         assert_eq!(truncate_chars("abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn ha_status_resync_ignores_retained_and_non_online_messages() {
+        let topic = "homeassistant/status";
+        assert!(should_resync_on_ha_status(topic, topic, b"online", false));
+        assert!(should_resync_on_ha_status(topic, topic, b"online\n", false));
+        assert!(!should_resync_on_ha_status(topic, topic, b"online", true));
+        assert!(!should_resync_on_ha_status(topic, topic, b"offline", false));
+        assert!(!should_resync_on_ha_status(
+            topic,
+            "other/topic",
+            b"online",
+            false
+        ));
     }
 }
